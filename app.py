@@ -21,6 +21,7 @@ if sys.stdout is None or PACKAGED:
     sys.stdout=sys.stderr=open(LOGS/'assistant.log',"a",encoding="utf-8",buffering=1)
 from screen import w, win32con, win32process, is_game, locate, read_only
 import game_start
+import game_watch
 import managed_session
 from actions import down, DEFAULTS, normalize_story_settings
 from worker import Worker
@@ -113,6 +114,7 @@ class Panel(Shell):
         self.executor=executor
         self._game_boot=None
         self.window_guard=None
+        self.game_watch=game_watch.Watch()
         self.child_mode=False
         self.child_control=Control(self)
         self.session=session
@@ -445,6 +447,7 @@ class Panel(Shell):
         if hasattr(self,'window_panel') and self.window_panel.isVisible():
             self.window_panel.status.setText(state)
         self.refresh_power()
+        self.watch_game_exit(h)
 
     def refresh_power(self, force=False):
         self.enable_background.setVisible(bool(self.running and self.connection_state=='background'
@@ -469,6 +472,23 @@ class Panel(Shell):
         self.start.setAccessibleName(translated+' F8')
         self.summary.setText(self.status.text())
         self.refresh_elapsed()
+
+    def watch_game_exit(self,h):
+        """Quit with the game the user closed; a running task owns its exits."""
+        if self.task_owns_game_exit() or QApplication.activeModalWidget():return False
+        identity=is_game(h,return_identity=True) if h else None
+        if not self.game_watch.closed(identity):return False
+        self.note('游戏已关闭，助手将随之退出')
+        self.close()
+        return True
+
+    def task_owns_game_exit(self):
+        """Tasks, updates and child sessions close the game on purpose."""
+        updates=self.updates
+        return bool(self.config_check or self.child_mode or self.executor or self.hotel_active
+                    or self._game_boot or getattr(self,'managed_task',False)
+                    or self.worker.inventory_scanning or updates.busy() or updates.closing
+                    or updates.installing or updates.check_job or updates.job or updates.stage)
 
     def refresh_elapsed(self, force=False):
         q=self.suite

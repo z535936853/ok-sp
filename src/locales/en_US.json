@@ -34,6 +34,7 @@
     "自动启动需要先在「设置 → 游戏启动器」确认官方启动器位置": "For automatic launch, confirm the official launcher path in Settings → Game Launcher.",
     "启动游戏失败，请核对官方启动器位置和窗口权限": "Launch failed. Check the official launcher path and window permissions.",
     "游戏已启动，请检查任务队列": "Game launched. Check the task queue.",
+    "游戏已关闭，助手将随之退出": "Game closed. Closing OK-SP.",
     "游戏未接受窗口调整，继续按实际画面识别": "The game did not accept the resize. Using the actual window size.",
     "当前窗口无法自动调整为 16:9，请使用窗口模式，继续按实际画面识别": "Unable to resize to 16:9. Use windowed mode. Continuing at the current size.",
     "正在调整游戏窗口，等待新画面": "Resizing the game window. Waiting for a fresh frame.",

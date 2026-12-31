@@ -28,7 +28,7 @@ index 8b75006..b35e8f5 100644
      let temp_path = path.with_file_name(format!(".app.json.{}.{sequence}.tmp", std::process::id()));
 
 diff --git a/src-tauri/src/app_service.rs b/src-tauri/src/app_service.rs
-index ac85797..702336d 100644
+index ac85797..528bf42 100644
 --- a/src-tauri/src/app_service.rs
 +++ b/src-tauri/src/app_service.rs
 @@ -71,10 +71,16 @@ fn check_python_env_exists(app_name: &str) -> bool {
@@ -49,7 +49,7 @@ index ac85797..702336d 100644
      Ok(task::spawn_blocking(move || process::scan_pids_related_to_app_dir(&app_base_path)).await?)
  }
 
-@@ -430,6 +436,55 @@ async fn backup_invalid_app_config(config_path: &Path) -> Result<PathBuf> {
+@@ -430,6 +436,62 @@ async fn backup_invalid_app_config(config_path: &Path) -> Result<PathBuf> {
  #[tauri::command]
  pub async fn load_app() -> Result<App, Error> {
      let _load_guard = APP_LOAD_LOCK.lock().await;
@@ -93,6 +93,13 @@ index ac85797..702336d 100644
 +        app.running = is_app_running(&app.name).await;
 +        *APP.lock().await = Some(app.clone());
 +        emit_app().await;
++        // A shortcut without arguments only needs the launcher as a splash.
++        // Explicit launcher commands keep the window so the request is applied.
++        if std::env::args_os().len() == 1
++            && !HAND_OFF_CHECKED.swap(true, AtomicOrdering::SeqCst)
++        {
++            tokio::spawn(hand_off_without_update(app.name.clone()));
++        }
 +        let mut checked = AUTO_START_CHECKED.lock().await;
 +        if !*checked && !app.running && overrides.auto_start.unwrap_or(app.auto_start) {
 +            schedule_auto_start(app.name.clone(), overrides.auto_start);
@@ -105,7 +112,7 @@ index ac85797..702336d 100644
      {
          let app = APP.lock().await.clone();
          if app.is_some() {
-@@ -668,6 +723,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
+@@ -668,6 +730,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
                  current_app.name == app_name
                      && auto_start_override.unwrap_or(current_app.auto_start)
                      && current_app.installed
@@ -113,7 +120,7 @@ index ac85797..702336d 100644
                      && !current_app.available_versions.is_empty()
                      && current_app.update_state == AppUpdateState::Idle
              });
-@@ -678,7 +734,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
+@@ -678,7 +741,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
          }
 
          info!("Auto-starting app '{}' after delay.", app_name);
@@ -122,7 +129,7 @@ index ac85797..702336d 100644
              error!("Auto-start for app '{}' failed: {:?}", app_name, e);
          }
      });
-@@ -741,6 +797,7 @@ async fn update_app_from_disk_at_version(setup_version: Option<&str>) -> Result<
+@@ -741,6 +804,7 @@ async fn update_app_from_disk_at_version(setup_version: Option<&str>) -> Result<
 
  #[tauri::command]
  pub async fn delete_app(app_name: &str) -> Result<(), Error> {
@@ -130,7 +137,7 @@ index ac85797..702336d 100644
      info!("Attempting to delete app: {}", app_name);
      let app_dir_lock = get_app_lock(app_name).await?;
      let _guard = app_dir_lock.lock().await;
-@@ -768,6 +825,7 @@ pub async fn update_app_preferences(
+@@ -768,6 +832,7 @@ pub async fn update_app_preferences(
      let app_dir_lock = get_app_lock(&app_name).await?;
      let _guard = app_dir_lock.lock().await;
      let mut app = get_app_by_name(&app_name).await?;
@@ -138,7 +145,7 @@ index ac85797..702336d 100644
 
      if let Some(update_method) = update_method {
          if !matches!(
-@@ -790,20 +848,88 @@ pub async fn update_app_preferences(
+@@ -790,20 +855,159 @@ pub async fn update_app_preferences(
          app.auto_start = auto_start;
      }
 
@@ -223,13 +230,84 @@ index ac85797..702336d 100644
      }
  }
 
++static HAND_OFF_CHECKED: AtomicBool = AtomicBool::new(false);
++
++/// The launcher is only a splash screen. Give the update source two seconds,
++/// then open the assistant and let it close this window: app.py repeats the
++/// update check with the saved proxy and CD-KEY anyway.
++async fn hand_off_without_update(app_name: String) {
++    let Some(dir) = crate::portable::package_dir() else {
++        return;
++    };
++    let Some(app_handle) = get_app_handle().cloned() else {
++        return;
++    };
++    let Ok(app) = get_app_by_name(&app_name).await else {
++        return;
++    };
++    let method = STARTUP_OVERRIDES.lock().await.update_method.clone();
++    let method = method.unwrap_or_else(|| app.effective_update_method().to_string());
++    let preview = method == UPDATE_METHOD_OPTION_AUTO_PRE_RELEASE;
++    let current = app.current_version.clone().unwrap_or_default();
++    let found = if method == UPDATE_METHOD_OPTION_MANUAL {
++        None
++    } else {
++        tokio::time::timeout(
++            Duration::from_secs(2),
++            crate::package_ui::remote_versions(&dir, preview),
++        )
++        .await
++        .ok()
++        .and_then(|result| result.ok())
++        .filter(|versions| {
++            versions.iter().any(|version| {
++                git::compare_version_tags(version, &current) == Some(Ordering::Greater)
++            })
++        })
++    };
++    if let Some(versions) = found {
++        info!("An update is available; keeping the launcher open.");
++        show_available_versions(&app_name, &dir, versions, preview).await;
++        return;
++    }
++    match start_app(app_handle.clone(), app_name.clone(), None, None).await {
++        Ok(()) => {
++            info!("Started OK-SP; closing the launcher.");
++            app_handle.exit(0);
++        }
++        Err(error) => error!("Could not hand over to OK-SP: {error:?}"),
++    }
++}
++
++/// Show the versions a quick check found without asking the source again.
++async fn show_available_versions(
++    app_name: &str,
++    dir: &Path,
++    versions: Vec<String>,
++    preview: bool,
++) {
++    let Ok(lock) = get_app_lock(app_name).await else {
++        return;
++    };
++    let _guard = lock.lock().await;
++    let Ok(mut app) = get_app_by_name(app_name).await else {
++        return;
++    };
++    let Some(current) = app.current_version.clone() else {
++        return;
++    };
++    app.available_versions = crate::package_ui::choices(dir, &current, versions, preview);
++    *APP.lock().await = Some(app);
++    emit_app().await;
++}
++
  #[tauri::command]
  pub async fn get_update_notes(app_name: String, version: String) -> Result<Vec<String>, Error> {
 +    crate::package_ui::require_git()?;
      let app_lock = get_app_lock(&app_name).await?;
      let _guard = app_lock.lock().await;
      let app = get_app_by_name(&app_name).await?;
-@@ -821,6 +947,7 @@ pub async fn get_version_list(
+@@ -821,6 +1025,7 @@ pub async fn get_version_list(
      number_versions: usize,
      release_only: bool,
  ) -> Result<Vec<git::VersionHistoryEntry>, Error> {
@@ -237,7 +315,7 @@ index ac85797..702336d 100644
      let app = get_app().await.ok_or_else(|| err!("App is not loaded."))?;
      let app_lock = get_app_lock(&app.name).await?;
      let _guard = app_lock.lock().await;
-@@ -863,6 +990,12 @@ fn icon_mime_type(path: &Path) -> Option<&'static str> {
+@@ -863,6 +1068,12 @@ fn icon_mime_type(path: &Path) -> Option<&'static str> {
      }
  }
 
@@ -250,7 +328,7 @@ index ac85797..702336d 100644
  async fn resolve_app_icon_path(app_name: &str, configured_path: &str) -> Option<PathBuf> {
      let configured_path = configured_path.trim();
      if configured_path.is_empty() {
-@@ -878,7 +1011,7 @@ async fn resolve_app_icon_path(app_name: &str, configured_path: &str) -> Option<
+@@ -878,7 +1089,7 @@ async fn resolve_app_icon_path(app_name: &str, configured_path: &str) -> Option<
          return None;
      }
 
@@ -259,7 +337,7 @@ index ac85797..702336d 100644
      let canonical_working_dir = tokio::fs::canonicalize(&working_dir).await.ok()?;
      let canonical_icon_path = tokio::fs::canonicalize(working_dir.join(relative_path))
          .await
-@@ -908,7 +1041,7 @@ async fn resolve_app_shortcut_icon_path(app_name: &str, configured_path: &str) -
+@@ -908,7 +1119,7 @@ async fn resolve_app_shortcut_icon_path(app_name: &str, configured_path: &str) -
 
      let ico_candidate = configured_icon.with_extension("ico");
      let canonical_ico = tokio::fs::canonicalize(ico_candidate).await.ok()?;
@@ -268,7 +346,7 @@ index ac85797..702336d 100644
          .await
          .ok()?;
      let metadata = tokio::fs::metadata(&canonical_ico).await.ok()?;
-@@ -956,6 +1089,7 @@ pub async fn get_app_icon(app_name: String) -> Result<tauri::ipc::Response, Erro
+@@ -956,6 +1167,7 @@ pub async fn get_app_icon(app_name: String) -> Result<tauri::ipc::Response, Erro
  /// only restores tracked files that are missing or modified (for example after
  /// `working` was recreated); files the app created there are kept.
  pub async fn update_working_from_repo(app_name: &str) -> Result<()> {
@@ -276,7 +354,7 @@ index ac85797..702336d 100644
      let repo_path = path::get_app_repo_path(app_name);
      info!(
          "update_working_from_repo {}: repo_path = {}, working_dir_path = {}",
-@@ -1004,6 +1138,7 @@ pub async fn setup_app_at_version(
+@@ -1004,6 +1216,7 @@ pub async fn setup_app_at_version(
      profile_name: &str,
      version: Option<&str>,
  ) -> Result<(), Error> {
@@ -284,7 +362,7 @@ index ac85797..702336d 100644
      let app_dir_lock = get_app_lock(app_name).await?;
      let _guard = app_dir_lock.lock().await;
 
-@@ -1167,6 +1302,7 @@ async fn rollback_to_previous_version(
+@@ -1167,6 +1380,7 @@ async fn rollback_to_previous_version(
 
  #[tauri::command]
  pub async fn update_to_version(app_name: &str, version: &str) -> Result<(), Error> {
@@ -292,7 +370,7 @@ index ac85797..702336d 100644
      info!("Updating {} to version {}", app_name, version);
      let app_dir_lock = get_app_lock(app_name).await?;
      let _lock_guard = app_dir_lock.lock().await;
-@@ -1565,7 +1701,7 @@ async fn check_running_on_start(app_name: &str) -> Result<bool> {
+@@ -1565,7 +1779,7 @@ async fn check_running_on_start(app_name: &str) -> Result<bool> {
              info!(
                  "App '{}' detected as running from '{}'. Updating status.",
                  app_name,
@@ -301,7 +379,7 @@ index ac85797..702336d 100644
              );
 
              set_app_running(app_name, true).await;
-@@ -1694,8 +1830,44 @@ except BaseException as _error:
+@@ -1694,8 +1908,44 @@ except BaseException as _error:
  }
 
  #[tauri::command]
@@ -347,7 +425,7 @@ index ac85797..702336d 100644
      *AUTO_START_CHECKED.lock().await = true;
      info!("Attempting to start app: {}", app_name);
      ensure_app_is_ready_to_start(&app_name).await?;
-@@ -1773,7 +1945,7 @@ pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Er
+@@ -1773,7 +2023,7 @@ pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Er
      }
 
      let pyappify_version = app_handle.package_info().version.to_string();
@@ -356,7 +434,7 @@ index ac85797..702336d 100644
          &app_name,
          &profile_to_run_with,
          app_snapshot.current_version.clone(),
-@@ -1781,6 +1953,9 @@ pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Er
+@@ -1781,6 +2031,9 @@ pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Er
          app_snapshot.update_note.clone(),
          pyappify_version,
      );
@@ -366,7 +444,7 @@ index ac85797..702336d 100644
      execute_python::run_python_script(
          app_name.as_str(),
          profile_to_run_with.main_script.as_str(),
-@@ -1972,6 +2147,9 @@ fn parse_app_preferences(json: &str) -> Result<(String, bool)> {
+@@ -1972,6 +2225,9 @@ fn parse_app_preferences(json: &str) -> Result<(String, bool)> {
  }
 
  pub async fn watch_app_config_changes() {
@@ -376,7 +454,7 @@ index ac85797..702336d 100644
      let mut ticker = interval(Duration::from_millis(500));
      let mut observed_contents: Option<String> = None;
      info!("Starting app.json preference watcher (500ms interval).");
-@@ -2047,6 +2225,14 @@ pub async fn periodically_update_app_running_status(app_handle: AppHandle) {
+@@ -2047,6 +2303,14 @@ pub async fn periodically_update_app_running_status(app_handle: AppHandle) {
          let Some(app_name) = APP.lock().await.as_ref().map(|app| app.name.clone()) else {
              continue;
          };
